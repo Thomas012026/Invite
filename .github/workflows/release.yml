@@ -91,7 +91,7 @@ jobs:
           }
 
       # ==========================================================
-      # IMPORT CERTIFICATE, SIGN INSTALLER AND VERIFY
+      # SIGN AND VERIFY INSTALLER
       # ==========================================================
 
       - name: Sign and verify installer
@@ -105,11 +105,11 @@ jobs:
           $pfxPath = Join-Path $env:RUNNER_TEMP 'release-signing.pfx'
           $cerPath = Join-Path $env:RUNNER_TEMP 'release-signing.cer'
 
-          $myStore = 'Cert:\CurrentUser\My'
           $rootStore = 'Cert:\CurrentUser\Root'
-
-          $thumbprint = $null
           $rootImported = $false
+          $thumbprint = $null
+          $securePassword = $null
+          $certificate = $null
 
           try {
             # ----------------------------------------------------
@@ -117,7 +117,7 @@ jobs:
             # ----------------------------------------------------
 
             if ([string]::IsNullOrWhiteSpace($env:SIGNTOOL_PATH) -or
-                -not (Test-Path -LiteralPath $env:SIGNTOOL_PATH)) {
+                -not (Test-Path -LiteralPath $env:SIGNTOOL_PATH -PathType Leaf)) {
               throw "SignTool executable is unavailable."
             }
 
@@ -140,9 +140,8 @@ jobs:
             # ----------------------------------------------------
 
             try {
-              $pfxBytes = [Convert]::FromBase64String(
-                $env:SIGN_CERT_BASE64.Trim()
-              )
+              $base64 = $env:SIGN_CERT_BASE64 -replace '\s', ''
+              $pfxBytes = [Convert]::FromBase64String($base64)
             }
             catch {
               throw "SIGN_CERT_BASE64 contains invalid Base64 data."
@@ -155,10 +154,10 @@ jobs:
             [IO.File]::WriteAllBytes($pfxPath, $pfxBytes)
 
             Write-Host "PFX decoded successfully."
-            Write-Host "PFX size: $($pfxBytes.Length) bytes"
+            Write-Host "PFX size: $($pfxBytes.Length) bytes."
 
             # ----------------------------------------------------
-            # Import PFX into current-user personal store
+            # Validate PFX and private key
             # ----------------------------------------------------
 
             $securePassword = ConvertTo-SecureString `
@@ -166,32 +165,22 @@ jobs:
               -AsPlainText `
               -Force
 
+            $flags = [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable -bor
+                     [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::EphemeralKeySet
+
             try {
-              $importedCertificates = Import-PfxCertificate `
-                -FilePath $pfxPath `
-                -CertStoreLocation $myStore `
-                -Password $securePassword `
-                -Exportable `
-                -ErrorAction Stop
+              $certificate = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
+                $pfxPath,
+                $env:SIGN_CERT_PASS,
+                $flags
+              )
             }
             catch {
-              throw "PFX import failed. Check the PFX password, Base64 secret, certificate format and private key. $($_.Exception.Message)"
+              throw "PFX validation failed. Check the PFX file and SIGN_CERT_PASS. $($_.Exception.Message)"
             }
 
-            if (-not $importedCertificates) {
-              throw "No certificates were imported from the PFX."
-            }
-
-            # ----------------------------------------------------
-            # Locate certificate containing private key
-            # ----------------------------------------------------
-
-            $certificate = $importedCertificates |
-              Where-Object { $_.HasPrivateKey } |
-              Select-Object -First 1
-
-            if (-not $certificate) {
-              throw "No imported certificate contains a private key."
+            if (-not $certificate.HasPrivateKey) {
+              throw "The PFX does not contain an accessible private key."
             }
 
             $thumbprint = $certificate.Thumbprint
@@ -211,11 +200,12 @@ jobs:
               throw "Signing certificate is expired or not yet valid."
             }
 
-            Write-Host "Certificate imported successfully."
+            Write-Host "Certificate validated."
             Write-Host "Subject: $($certificate.Subject)"
             Write-Host "Issuer: $($certificate.Issuer)"
             Write-Host "Thumbprint: $thumbprint"
             Write-Host "Private key available: $($certificate.HasPrivateKey)"
+            Write-Host "Expires: $($certificate.NotAfter)"
 
             # ----------------------------------------------------
             # Check Code Signing EKU when present
@@ -246,13 +236,16 @@ jobs:
             }
 
             # ----------------------------------------------------
-            # Configure temporary trust for self-signed certs
+            # Temporarily trust self-signed certificate for
+            # signature verification on this GitHub runner
             # ----------------------------------------------------
 
             if ($certificate.Subject -eq $certificate.Issuer) {
-              $certificate.Export(
+              $cerBytes = $certificate.Export(
                 [System.Security.Cryptography.X509Certificates.X509ContentType]::Cert
-              ) | Set-Content -LiteralPath $cerPath -Encoding Byte
+              )
+
+              [IO.File]::WriteAllBytes($cerPath, $cerBytes)
 
               Import-Certificate `
                 -FilePath $cerPath `
@@ -266,16 +259,18 @@ jobs:
             }
 
             # ----------------------------------------------------
-            # Sign installer
+            # Sign installer directly using the PFX
             # ----------------------------------------------------
 
+            Write-Host "Signing installer with PFX..."
+
             & $env:SIGNTOOL_PATH sign `
-              /sha1 $thumbprint `
-              /s My `
+              /f $pfxPath `
+              /p $env:SIGN_CERT_PASS `
               /fd SHA256 `
-              /tr https://timestamp.digicert.com `
+              /tr http://timestamp.digicert.com `
               /td SHA256 `
-              /d "Invite Recorder" `
+              /d "CandidInvite Installer Setup" `
               $installer
 
             if ($LASTEXITCODE -ne 0) {
@@ -287,6 +282,8 @@ jobs:
             # ----------------------------------------------------
             # Verify signature using SignTool
             # ----------------------------------------------------
+
+            Write-Host "Verifying installer signature with SignTool..."
 
             & $env:SIGNTOOL_PATH verify /pa /all /v $installer
 
@@ -314,6 +311,7 @@ jobs:
 
             Write-Host "Authenticode signature verified successfully."
             Write-Host "Verified signer: $($signature.SignerCertificate.Subject)"
+            Write-Host "Verified thumbprint: $thumbprint"
 
           }
           finally {
@@ -321,18 +319,15 @@ jobs:
             # Remove temporary certificate material
             # ----------------------------------------------------
 
-            if ($thumbprint) {
-              Remove-Item `
-                -LiteralPath "$myStore\$thumbprint" `
-                -Force `
-                -ErrorAction SilentlyContinue
-            }
-
             if ($rootImported -and $thumbprint) {
               Remove-Item `
                 -LiteralPath "$rootStore\$thumbprint" `
                 -Force `
                 -ErrorAction SilentlyContinue
+            }
+
+            if ($certificate) {
+              $certificate.Dispose()
             }
 
             Remove-Item `
@@ -345,8 +340,9 @@ jobs:
               -Force `
               -ErrorAction SilentlyContinue
 
-            Remove-Variable securePassword `
-              -ErrorAction SilentlyContinue
+            if ($securePassword) {
+              $securePassword.Dispose()
+            }
           }
 
       # ==========================================================
@@ -396,7 +392,7 @@ jobs:
       # DEPLOY API WORKER
       # ==========================================================
 
-      - name: Deploy API Worker (invite-video-events)
+      - name: Deploy API Worker (video-events)
         shell: bash
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
