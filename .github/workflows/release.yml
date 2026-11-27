@@ -8,6 +8,7 @@ on:
 jobs:
   release:
     runs-on: windows-latest
+    environment: CandidInvite-Production
     permissions:
       contents: write
 
