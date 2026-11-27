@@ -4,6 +4,12 @@ name: Release
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Existing GitHub Release tag (example: v1.0.0.0)'
+        required: true
+        type: string
 
 jobs:
   release:
@@ -23,31 +29,85 @@ jobs:
           persist-credentials: true
 
       # ==========================================================
-      # BUILD INSTALLER
+      # RESOLVE RELEASE TAG
       # ==========================================================
 
-      - name: Build installer
+      - name: Resolve release tag
         shell: pwsh
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           $ErrorActionPreference = 'Stop'
 
-          # Preserve your existing installer build command here.
-          # Expected output: dist/zoom_v7.2.5.exe
+          if (-not [string]::IsNullOrWhiteSpace($env:INPUT_RELEASE_TAG)) {
+            $releaseTag = $env:INPUT_RELEASE_TAG.Trim()
+          }
+          else {
+            $releaseTag = $env:GITHUB_REF_NAME
+          }
 
-          $installer = Join-Path $PWD 'dist\zoom_v7.2.5.exe'
+          if ($releaseTag -notmatch '^v.+$') {
+            throw "Invalid release tag: $releaseTag"
+          }
+
+          "RELEASE_TAG=$releaseTag" |
+            Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+          Write-Host "Release tag: $releaseTag"
+
+      # ==========================================================
+      # DOWNLOAD EXISTING RELEASE EXECUTABLE
+      # ==========================================================
+
+      - name: Download installer from GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          if ([string]::IsNullOrWhiteSpace($env:GH_TOKEN)) {
+            throw "GitHub token is unavailable."
+          }
+
+          $dist = Join-Path $PWD 'dist'
+
+          New-Item -ItemType Directory -Path $dist -Force |
+            Out-Null
+
+          if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
+            throw "GitHub CLI is not installed on the runner."
+          }
+
+          Write-Host "Downloading release asset..."
+          Write-Host "Repository: $env:GITHUB_REPOSITORY"
+          Write-Host "Tag: $env:RELEASE_TAG"
+          Write-Host "Asset: zoom_v7.2.5.exe"
+
+          & gh release download $env:RELEASE_TAG `
+            --repo $env:GITHUB_REPOSITORY `
+            --pattern "zoom_v7.2.5.exe" `
+            --dir $dist `
+            --clobber
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Unable to download the executable. Confirm that the release and asset already exist."
+          }
+
+          $installer = Join-Path $dist 'zoom_v7.2.5.exe'
 
           if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) {
-            throw "Installer build output is missing: $installer. Insert your actual build command before this validation."
+            throw "Release executable was not downloaded: $installer"
           }
 
           $file = Get-Item -LiteralPath $installer
 
           if ($file.Length -le 0) {
-            throw "Installer output is empty."
+            throw "Downloaded executable is empty."
           }
 
-          Write-Host "Installer found: $($file.FullName)"
-          Write-Host "Installer size: $($file.Length) bytes"
+          Write-Host "Installer downloaded successfully."
+          Write-Host "File size: $($file.Length) bytes."
 
       # ==========================================================
       # LOCATE AND VERIFY SIGNTOOL
@@ -347,92 +407,47 @@ jobs:
           }
 
       # ==========================================================
-      # GITHUB RELEASE
+      # COMPUTE SHA256 AND FILE SIZE
       # ==========================================================
 
-      - name: Upload to GitHub Release
+      - name: Calculate SHA256 and file size
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $installer = Join-Path $PWD 'dist\zoom_v7.2.5.exe'
+
+          if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) {
+            throw "Signed installer is missing."
+          }
+
+          $file = Get-Item -LiteralPath $installer
+          $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash
+
+          Write-Host "Installer: $($file.Name)"
+          Write-Host "Size: $($file.Length) bytes"
+          Write-Host "SHA256: $hash"
+
+          @(
+            "## Release verification"
+            ""
+            "- **File:** $($file.Name)"
+            "- **Size:** $($file.Length) bytes"
+            "- **SHA256:** ``$hash``"
+            "- **Signature:** Valid"
+            "- **Release tag:** $env:RELEASE_TAG"
+          ) | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8
+
+      # ==========================================================
+      # UPLOAD SIGNED EXECUTABLE TO EXISTING GITHUB RELEASE
+      # ==========================================================
+
+      - name: Upload signed installer to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: dist/zoom_v7.2.5.exe
-          tag_name: ${{ github.ref_name }}
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
+          overwrite_files: true
+          fail_on_unmatched_files: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      # ==========================================================
-      # COMPUTE HASH AND UPDATE REGISTRY
-      # ==========================================================
-
-      - name: Compute hash + registry entry
-        shell: bash
-        run: |
-          node scripts/sign-and-hash.mjs dist/zoom_v7.2.5.exe \
-            --owner "${{ github.repository_owner }}" \
-            --repo "${{ github.event.repository.name }}" \
-            --tag "${{ github.ref_name }}"
-
-      # ==========================================================
-      # COMMIT REGISTRY
-      # ==========================================================
-
-      - name: Commit registry.json
-        shell: bash
-        run: |
-          git config user.name "release-bot"
-          git config user.email "release-bot@users.noreply.github.com"
-
-          git add worker/src/registry.json
-
-          if ! git diff --cached --quiet; then
-            git commit -m "chore(release): ${{ github.ref_name }} registry update"
-            git push
-          else
-            echo "No registry changes to commit."
-          fi
-
-      # ==========================================================
-      # DEPLOY API WORKER
-      # ==========================================================
-
-      - name: Deploy API Worker (video-events)
-        shell: bash
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: |
-          npx wrangler deploy --config worker/wrangler.toml
-
-      # ==========================================================
-      # DEPLOY FRONTEND WORKER
-      # ==========================================================
-
-      - name: Validate frontend assets
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-
-          $requiredFiles = @(
-            "public/index.html",
-            "public/app.js",
-            "public/styles.css",
-            "public/_redirects"
-          )
-
-          foreach ($file in $requiredFiles) {
-            if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
-              throw "Required frontend file is missing: $file"
-            }
-          }
-
-          Write-Host "Frontend asset validation successful."
-
-      - name: Deploy frontend Worker (invite-connect)
-        shell: pwsh
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-
-          npx wrangler deploy --config wrangler.jsonc --name invite-connect
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "Frontend Worker deployment failed."
-          }
