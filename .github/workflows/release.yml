@@ -12,7 +12,14 @@ jobs:
       contents: write
 
     steps:
-      - uses: actions/checkout@v4
+      # ==========================================================
+      # CHECKOUT
+      # ==========================================================
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: true
 
       # ==========================================================
       # BUILD INSTALLER
@@ -21,8 +28,25 @@ jobs:
       - name: Build installer
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+
           # Preserve your existing installer build command here.
           # Expected output: dist/zoom_v7.2.5.exe
+
+          $installer = Join-Path $PWD 'dist\zoom_v7.2.5.exe'
+
+          if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) {
+            throw "Installer build output is missing: $installer. Insert your actual build command before this validation."
+          }
+
+          $file = Get-Item -LiteralPath $installer
+
+          if ($file.Length -le 0) {
+            throw "Installer output is empty."
+          }
+
+          Write-Host "Installer found: $($file.FullName)"
+          Write-Host "Installer size: $($file.Length) bytes"
 
       # ==========================================================
       # LOCATE AND VERIFY SIGNTOOL
@@ -31,9 +55,11 @@ jobs:
       - name: Locate SignTool
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+
           $sdkRoot = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
 
-          if (-not (Test-Path $sdkRoot)) {
+          if (-not (Test-Path -LiteralPath $sdkRoot)) {
             throw "Windows SDK directory not found: $sdkRoot"
           }
 
@@ -42,7 +68,7 @@ jobs:
             -Filter signtool.exe `
             -Recurse `
             -File `
-            -ErrorAction SilentlyContinue |
+            -ErrorAction Stop |
             Where-Object {
               $_.FullName -match '\\x64\\signtool\.exe$'
             } |
@@ -50,64 +76,278 @@ jobs:
             Select-Object -First 1
 
           if (-not $signTool) {
-            throw "Windows SDK SignTool x64 was not found on this runner."
+            throw "Windows SDK SignTool x64 was not found."
           }
 
           "SIGNTOOL_PATH=$($signTool.FullName)" |
             Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-          Write-Host "SignTool found: $($signTool.FullName)" -ForegroundColor Green
+          Write-Host "SignTool found: $($signTool.FullName)"
 
           & $signTool.FullName /?
 
           if ($LASTEXITCODE -ne 0) {
-            throw "SignTool verification failed."
+            throw "SignTool startup verification failed."
           }
 
       # ==========================================================
-      # SIGN INSTALLER
+      # IMPORT CERTIFICATE, SIGN INSTALLER AND VERIFY
       # ==========================================================
 
-      - name: Sign installer (Authenticode)
+      - name: Sign and verify installer
         shell: pwsh
         env:
           SIGN_CERT_BASE64: ${{ secrets.SIGN_CERT_BASE64 }}
           SIGN_CERT_PASS: ${{ secrets.SIGN_CERT_PASS }}
         run: |
-          if (-not $env:SIGNTOOL_PATH -or -not (Test-Path $env:SIGNTOOL_PATH)) {
-            throw "SignTool executable is unavailable."
+          $ErrorActionPreference = 'Stop'
+
+          $pfxPath = Join-Path $env:RUNNER_TEMP 'release-signing.pfx'
+          $cerPath = Join-Path $env:RUNNER_TEMP 'release-signing.cer'
+
+          $myStore = 'Cert:\CurrentUser\My'
+          $rootStore = 'Cert:\CurrentUser\Root'
+
+          $thumbprint = $null
+          $rootImported = $false
+
+          try {
+            # ----------------------------------------------------
+            # Validate required environment variables
+            # ----------------------------------------------------
+
+            if ([string]::IsNullOrWhiteSpace($env:SIGNTOOL_PATH) -or
+                -not (Test-Path -LiteralPath $env:SIGNTOOL_PATH)) {
+              throw "SignTool executable is unavailable."
+            }
+
+            if ([string]::IsNullOrWhiteSpace($env:SIGN_CERT_BASE64)) {
+              throw "SIGN_CERT_BASE64 secret is missing."
+            }
+
+            if ([string]::IsNullOrWhiteSpace($env:SIGN_CERT_PASS)) {
+              throw "SIGN_CERT_PASS secret is missing."
+            }
+
+            $installer = Join-Path $PWD 'dist\zoom_v7.2.5.exe'
+
+            if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) {
+              throw "Installer does not exist: $installer"
+            }
+
+            # ----------------------------------------------------
+            # Decode Base64 PFX
+            # ----------------------------------------------------
+
+            try {
+              $pfxBytes = [Convert]::FromBase64String(
+                $env:SIGN_CERT_BASE64.Trim()
+              )
+            }
+            catch {
+              throw "SIGN_CERT_BASE64 contains invalid Base64 data."
+            }
+
+            if ($pfxBytes.Length -lt 100) {
+              throw "Decoded PFX file is unexpectedly small."
+            }
+
+            [IO.File]::WriteAllBytes($pfxPath, $pfxBytes)
+
+            Write-Host "PFX decoded successfully."
+            Write-Host "PFX size: $($pfxBytes.Length) bytes"
+
+            # ----------------------------------------------------
+            # Import PFX into current-user personal store
+            # ----------------------------------------------------
+
+            $securePassword = ConvertTo-SecureString `
+              -String $env:SIGN_CERT_PASS `
+              -AsPlainText `
+              -Force
+
+            try {
+              $importedCertificates = Import-PfxCertificate `
+                -FilePath $pfxPath `
+                -CertStoreLocation $myStore `
+                -Password $securePassword `
+                -Exportable `
+                -ErrorAction Stop
+            }
+            catch {
+              throw "PFX import failed. Check the PFX password, Base64 secret, certificate format and private key. $($_.Exception.Message)"
+            }
+
+            if (-not $importedCertificates) {
+              throw "No certificates were imported from the PFX."
+            }
+
+            # ----------------------------------------------------
+            # Locate certificate containing private key
+            # ----------------------------------------------------
+
+            $certificate = $importedCertificates |
+              Where-Object { $_.HasPrivateKey } |
+              Select-Object -First 1
+
+            if (-not $certificate) {
+              throw "No imported certificate contains a private key."
+            }
+
+            $thumbprint = $certificate.Thumbprint
+
+            if ([string]::IsNullOrWhiteSpace($thumbprint)) {
+              throw "Certificate thumbprint is missing."
+            }
+
+            # ----------------------------------------------------
+            # Validate certificate dates
+            # ----------------------------------------------------
+
+            $now = Get-Date
+
+            if ($now -lt $certificate.NotBefore -or
+                $now -gt $certificate.NotAfter) {
+              throw "Signing certificate is expired or not yet valid."
+            }
+
+            Write-Host "Certificate imported successfully."
+            Write-Host "Subject: $($certificate.Subject)"
+            Write-Host "Issuer: $($certificate.Issuer)"
+            Write-Host "Thumbprint: $thumbprint"
+            Write-Host "Private key available: $($certificate.HasPrivateKey)"
+
+            # ----------------------------------------------------
+            # Check Code Signing EKU when present
+            # ----------------------------------------------------
+
+            $ekuExtension = $certificate.Extensions |
+              Where-Object {
+                $_.Oid.Value -eq '2.5.29.37'
+              } |
+              Select-Object -First 1
+
+            if ($ekuExtension) {
+              $eku = New-Object System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension
+              $eku.CopyFrom($ekuExtension)
+
+              $codeSigningAllowed = $false
+
+              foreach ($oid in $eku.EnhancedKeyUsages) {
+                if ($oid.Value -eq '1.3.6.1.5.5.7.3.3') {
+                  $codeSigningAllowed = $true
+                  break
+                }
+              }
+
+              if (-not $codeSigningAllowed) {
+                throw "Certificate EKU does not permit Code Signing."
+              }
+            }
+
+            # ----------------------------------------------------
+            # Configure temporary trust for self-signed certs
+            # ----------------------------------------------------
+
+            if ($certificate.Subject -eq $certificate.Issuer) {
+              $certificate.Export(
+                [System.Security.Cryptography.X509Certificates.X509ContentType]::Cert
+              ) | Set-Content -LiteralPath $cerPath -Encoding Byte
+
+              Import-Certificate `
+                -FilePath $cerPath `
+                -CertStoreLocation $rootStore `
+                -ErrorAction Stop | Out-Null
+
+              $rootImported = $true
+
+              Write-Host "Self-signed certificate detected."
+              Write-Host "Temporary runner-only trust installed for verification."
+            }
+
+            # ----------------------------------------------------
+            # Sign installer
+            # ----------------------------------------------------
+
+            & $env:SIGNTOOL_PATH sign `
+              /sha1 $thumbprint `
+              /s My `
+              /fd SHA256 `
+              /tr https://timestamp.digicert.com `
+              /td SHA256 `
+              /d "Invite Recorder" `
+              $installer
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "SignTool signing failed. Exit code: $LASTEXITCODE"
+            }
+
+            Write-Host "Installer signing completed."
+
+            # ----------------------------------------------------
+            # Verify signature using SignTool
+            # ----------------------------------------------------
+
+            & $env:SIGNTOOL_PATH verify /pa /all /v $installer
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "SignTool signature verification failed. Exit code: $LASTEXITCODE"
+            }
+
+            # ----------------------------------------------------
+            # Verify Authenticode signature using PowerShell
+            # ----------------------------------------------------
+
+            $signature = Get-AuthenticodeSignature -FilePath $installer
+
+            if ($signature.Status -ne 'Valid') {
+              throw "Authenticode verification failed: $($signature.Status) - $($signature.StatusMessage)"
+            }
+
+            if (-not $signature.SignerCertificate) {
+              throw "Verified signature has no signer certificate."
+            }
+
+            if ($signature.SignerCertificate.Thumbprint -ne $thumbprint) {
+              throw "Installer was signed with an unexpected certificate."
+            }
+
+            Write-Host "Authenticode signature verified successfully."
+            Write-Host "Verified signer: $($signature.SignerCertificate.Subject)"
+
           }
+          finally {
+            # ----------------------------------------------------
+            # Remove temporary certificate material
+            # ----------------------------------------------------
 
-          [IO.File]::WriteAllBytes(
-            "cert.pfx",
-            [Convert]::FromBase64String($env:SIGN_CERT_BASE64)
-          )
+            if ($thumbprint) {
+              Remove-Item `
+                -LiteralPath "$myStore\$thumbprint" `
+                -Force `
+                -ErrorAction SilentlyContinue
+            }
 
-          & "$env:SIGNTOOL_PATH" sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 `
-            /f cert.pfx /p $env:SIGN_CERT_PASS `
-            /d "Invite Recorder" `
-            dist\zoom_v7.2.5.exe
+            if ($rootImported -and $thumbprint) {
+              Remove-Item `
+                -LiteralPath "$rootStore\$thumbprint" `
+                -Force `
+                -ErrorAction SilentlyContinue
+            }
 
-          if ($LASTEXITCODE -ne 0) {
-            throw "Installer signing failed."
+            Remove-Item `
+              -LiteralPath $pfxPath `
+              -Force `
+              -ErrorAction SilentlyContinue
+
+            Remove-Item `
+              -LiteralPath $cerPath `
+              -Force `
+              -ErrorAction SilentlyContinue
+
+            Remove-Variable securePassword `
+              -ErrorAction SilentlyContinue
           }
-
-          Remove-Item cert.pfx -Force
-
-      # ==========================================================
-      # VERIFY SIGNATURE
-      # ==========================================================
-
-      - name: Verify signature
-        shell: pwsh
-        run: |
-          $sig = Get-AuthenticodeSignature dist\zoom_v7.2.5.exe
-
-          if ($sig.Status -ne 'Valid') {
-            throw "Signature invalid: $($sig.Status)"
-          }
-
-          Write-Host "Authenticode signature verified successfully." -ForegroundColor Green
 
       # ==========================================================
       # GITHUB RELEASE
@@ -118,6 +358,8 @@ jobs:
         with:
           files: dist/zoom_v7.2.5.exe
           tag_name: ${{ github.ref_name }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       # ==========================================================
       # COMPUTE HASH AND UPDATE REGISTRY
@@ -143,9 +385,12 @@ jobs:
 
           git add worker/src/registry.json
 
-          git commit -m "chore(release): ${{ github.ref_name }} registry update" || echo "no changes"
-
-          git push
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(release): ${{ github.ref_name }} registry update"
+            git push
+          else
+            echo "No registry changes to commit."
+          fi
 
       # ==========================================================
       # DEPLOY API WORKER
@@ -165,6 +410,8 @@ jobs:
       - name: Validate frontend assets
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+
           $requiredFiles = @(
             "public/index.html",
             "public/app.js",
@@ -173,18 +420,20 @@ jobs:
           )
 
           foreach ($file in $requiredFiles) {
-            if (-not (Test-Path $file)) {
+            if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
               throw "Required frontend file is missing: $file"
             }
           }
 
-          Write-Host "Frontend asset validation successful." -ForegroundColor Green
+          Write-Host "Frontend asset validation successful."
 
       - name: Deploy frontend Worker (invite-connect)
         shell: pwsh
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |
+          $ErrorActionPreference = 'Stop'
+
           npx wrangler deploy --config wrangler.jsonc --name invite-connect
 
           if ($LASTEXITCODE -ne 0) {
